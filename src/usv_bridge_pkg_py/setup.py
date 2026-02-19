@@ -21,6 +21,7 @@ setup(
     entry_points={
         'console_scripts': [
             'bridge_prototype = usv_bridge_pkg_py.bridge_prototype:main',
+            'ardu_bridge = usv_bridge_pkg_py.ardu_bridge:main',
         ],
     },
 )
