@@ -69,6 +69,14 @@ class MavState:
     ekf_compass_var: Optional[float] = None
     ekf_terrain_alt_var: Optional[float] = None
 
+
+
+########################################################################
+#### HELPER FUNCTIONS
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
 """
 Current state: sends RCOverride messages to actuate the thrusters. 
 subscriber topics:
@@ -92,7 +100,12 @@ class BridgePrototype(Node):
 
 
 
-        
+        ########################################################################
+        ### Node parameters
+
+        self.declare_parameter("print_debug", True)
+
+        self.print_debug = self.get_parameter("print_debug").value
 
         ########################################################################
         ### system parameters
@@ -142,6 +155,7 @@ class BridgePrototype(Node):
             # EKF health
             mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT: 5,
         }
+        
 
         self.desired_hz_publish = { # dictionary with desired publisher rates, using publisher functions as key
             self.publish_heartbeat: 1,
@@ -173,9 +187,15 @@ class BridgePrototype(Node):
         ### connection parameters
         self.declare_parameter("udp_string_pamela", "udpin:0.0.0.0:14552")
         self.declare_parameter("udp_string_blueboat", "udpin:0.0.0.0:14550")
+        self.declare_parameter("auto_arm_on_connection", False) # !!! Leave at False !!! Should only be activated for rovers. Definition in vehicle profile step
 
         self.udp_string_pamela = self.get_parameter("udp_string_pamela").value
         self.udp_string_blueboat = self.get_parameter("udp_string_blueboat").value
+        self.auto_arm_on_connection = self.get_parameter("auto_arm_on_connection").value
+
+        ### operator override parameters
+        self.declare_parameter("operator_control_timeout", 0.1) # s, how long after last operator command the vehicle enters hold/loiter mode
+        self.operator_control_timeout = self.get_parameter("operator_control_timeout").value
 
         ### direct control parameters
         self.declare_parameter("direct_control_invert_reverse_turn", False) # inverts turning direction when reversing, more natural boating
@@ -184,9 +204,15 @@ class BridgePrototype(Node):
         self.declare_parameter("rc_override_limit_ccw", 1400)
         self.declare_parameter("rc_override_limit_cw", 1600)
 
-        self.declare_parameter("manual_control_limit_x", 1.0)
-        self.declare_parameter("manual_control_limit_y", 1.0)
-        self.declare_parameter("manual_control_limit_z", 1.0)
+        self.declare_parameter("manual_control_limit_x", 0.5) # m/s
+        self.declare_parameter("manual_control_limit_y", 0.5) # m/s
+        self.declare_parameter("manual_control_limit_z", 0.5) # m/s
+
+        self.declare_parameter("manual_control_limit_rx", 0.2) # rad/s
+        self.declare_parameter("manual_control_limit_ry", 0.2) # rad/s
+        self.declare_parameter("manual_control_limit_rz", 0.2) # rad/s
+
+
 
         self.direct_control_invert_reverse_turn = self.get_parameter("direct_control_invert_reverse_turn").value
         self.rc_override_limit_forward = self.get_parameter("rc_override_limit_forward").value
@@ -197,6 +223,10 @@ class BridgePrototype(Node):
         self.manual_control_limit_x = self.get_parameter("manual_control_limit_x").value
         self.manual_control_limit_y = self.get_parameter("manual_control_limit_y").value
         self.manual_control_limit_z = self.get_parameter("manual_control_limit_z").value
+
+        self.manual_control_limit_rx = self.get_parameter("manual_control_limit_rx").value
+        self.manual_control_limit_ry = self.get_parameter("manual_control_limit_ry").value
+        self.manual_control_limit_rz = self.get_parameter("manual_control_limit_rz").value
         ########################################################################
         ## frequencies and intervals
         self.declare_parameter("main_loop_frequency", 100.0) # Hz
@@ -218,24 +248,35 @@ class BridgePrototype(Node):
 
         # timer variables
         self.last_heartbeat_ts = 0.0
+        self.last_operator_control_update_ts = 0.0
         self.last_direct_control_update_ts = 0.0
         self.last_control_sent_ts = 0.0
         self.last_telemetry_check_ts = 0.0
         self.last_connection_retry_ts = 0.0
 
-        self.last_publish_ts = {
-            self.publish_heartbeat: 0.0,
-            self.publish_attitude: 0.0,
-            self.publish_local_position_ned: 0.0,
-            self.publish_global_position: 0.0,
-            self.publish_sys_status: 0.0,
-            self.publish_nav_controller_output: 0.0,
-            self.publish_ekf_status: 0.0
 
-        }
+        self.last_publish_ts = {} # empty dictionary for the last_publish_ts for the individual publishers
+        # automatically create timestamp objects for all publisher functions --> only add to desired_hz list
+        for publisher_fkt, hz in self.desired_hz_publish.items():
+            self.last_publish_ts[publisher_fkt] = 0.0 # initialize all publish_ts as 0.0
+
+
+
+        ## manual backup for last_publish_ts
+        # self.last_publish_ts = {
+        #     self.publish_heartbeat: 0.0,
+        #     self.publish_attitude: 0.0,
+        #     self.publish_local_position_ned: 0.0,
+        #     self.publish_global_position: 0.0,
+        #     self.publish_sys_status: 0.0,
+        #     self.publish_nav_controller_output: 0.0,
+        #     self.publish_ekf_status: 0.0
+
+        # }
 
         # state variables
         #### remote command container
+        self.operator_control_cmd = Twist()
         self.direct_control_cmd = Twist()
         #### rc override buffer
         self.steer = 1500
@@ -245,6 +286,7 @@ class BridgePrototype(Node):
         self.connected = False
         self.heartbeat = False
         self.armed = False
+        self.operator_control_lock = False # flag to keep track of whether vehicle can accept commands that are not direct user control
 
         ##############################################################################
         ### PUBLISHERS ###################
@@ -255,12 +297,14 @@ class BridgePrototype(Node):
         ###############################################################################
         ### SUBSCRIBERS ##################
 
-        self.direct_control_cmd_subscriber = self.create_subscription(Twist, "/cmd_vel", self.direct_control_cmd_cb, 1)
+        self.operator_control_cmd_subscriber = self.create_subscription(Twist, "/cmd_vel", self.operator_control_command_cb, 1)
 
         ###############################################################################
         #### VEHICLE PROFILE #########
         # vehicle profile function variables
         self.send_direct_control = None
+        self.mode_for_direct_control = None # which mode the vehicle has to be in to accept direct control
+        self.mode_after_direct_control_timeout = None # which mode the vehicle will switch to in operator lock after direct control timeout
 
         # vehicle profile connection variables
         self.udp_string = None
@@ -271,10 +315,14 @@ class BridgePrototype(Node):
         elif self.vehicle_profile == "blueboat":
             self.send_direct_control = self.send_manual_control # function pointers
             self.udp_string = self.udp_string_blueboat
+            self.mode_for_direct_control = 15 # "guided"
+            self.mode_after_direct_control_timeout = 4 # "hold" for now, potentially loiter later
+            self.auto_arm_on_connection = True # not too dangerous on a boat, dangerous on UAV
 
         elif self.vehicle_profile == "pamela":
             self.send_direct_control = self.send_rc_override # function pointers
             self.udp_string = self.udp_string_pamela
+            self.auto_arm_on_connection = True
 
         ################################################################################
         #### initial connection ###########
@@ -319,6 +367,9 @@ class BridgePrototype(Node):
                     self._mav_thread = threading.Thread(target=self._mavlink_rx_loop, daemon=True)
                     self._mav_thread.start()
                     self.get_logger().info("Started MAVLink RX thread.")
+
+                if self.auto_arm_on_connection: # TODO: bad idea? :P
+                    self.arm()
 
                 
                 now = self.get_clock().now().nanoseconds / 1e9
@@ -478,12 +529,36 @@ class BridgePrototype(Node):
             self.bridge.target_component,
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
             0,
-            1,
+            1, # 0 for disarm, 1 for arm
             0, 0, 0, 0, 0, 0
         )
-    
 
-    def rc_override(self, steer=None, throttle=None):
+    def disarm(self):
+        #arming message
+        self.bridge.mav.command_long_send(
+            self.bridge.target_system,
+            self.bridge.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            0, # 0 for disarm, 1 for arm
+            0, 0, 0, 0, 0, 0
+        )
+
+    def set_mode(self, mode_id):
+        self.bridge.mav.command_long_send(
+            self.bridge.target_system, self.bridge.target_component,
+            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, # Mode flag
+            mode_id, # Custom mode
+            0, 0, 0, 0, 0 # Unused parameters
+        )
+
+    #### OPERATOR CONTROL OVERRIDE
+    def deactivate_operator_control_lock(self):
+        self.get_logger().warn("Operator control lock deactivate.")
+        self.operator_control_lock = False
+
+    def send_rc_override(self, steer=None, throttle=None): # TODO: fix this for Pamela
         channels = [65535]*18
         if steer is not None:
             channels[0] = steer
@@ -495,11 +570,44 @@ class BridgePrototype(Node):
             *channels
         )
 
-    def send_manual_control(self, twist):
-        return
+    def send_manual_control(self, twist=None):
+        if self.bridge is None or not self.connected:
+            return
+        if twist is not None:
+            if self.state_container.base_mode != self.mode_for_direct_control and self.mode_for_direct_control is not None:
+                self.set_mode(self.mode_for_direct_control)
+                self.get_logger().info(f"Attempt changing to {self.ROVER_MODE[self.mode_for_direct_control]} to send manual control commands.")
+            elif self.state_container.base_mode == self.mode_for_direct_control and self.mode_for_direct_control is not None:
+                x = clamp(twist.linear.x / self.manual_control_limit_x, -1.0, 1.0)
+                r = clamp(twist.angular.z / self.manual_control_limit_rz, -1.0, 1.0)
+
+                x_i = int(round(x * 1000.0))
+                r_i = int(round(r * 1000.0))
+
+                # Boat-like behavior: invert turning when reversing
+                if self.direct_control_invert_reverse_turn and x_i < 0:
+                    r_i = -r_i
+
+                # Lateral/throttle axes unused for Rover; keep 0
+                y_i = 0
+                z_i = 0
+                
+                
+                # Send MANUAL_CONTROL
+                try:
+                    self.bridge.mav.manual_control_send(
+                        self.bridge.target_system,
+                        x_i,   # forward/back
+                        y_i,   # lateral
+                        z_i,   # throttle (unused here)
+                        r_i,   # yaw
+                        0      # buttons
+                    )
+                except Exception as e:
+                    self.get_logger().warn(f"Could not send manual command: {e}")
     
     def send(self):
-        self.rc_override(self.steer, self.throttle)
+        self.send_rc_override(self.steer, self.throttle)
 
     
 
@@ -524,10 +632,16 @@ class BridgePrototype(Node):
     ################################################
     ### CALLBACKS
     
-    def direct_control_command_cb(self, msg):
+    def operator_control_command_cb(self, msg):
         now = self.get_clock().now().nanoseconds / 1e9
-        self.direct_control_cmd = msg
-        self.last_direct_control_update_ts = now
+        if self.print_debug:
+            self.get_logger().info("Operator command received")
+        if not self.operator_control_lock:
+            self.operator_control_lock = True
+            self.get_logger().warn("Operator control lock engaged, discarding automatic commands.")
+        self.operator_control_cmd = msg
+        self.last_operator_control_update_ts = now
+
 
     def send_heartbeat_callback(self):
         self.bridge.mav.heartbeat_send(
@@ -553,6 +667,7 @@ class BridgePrototype(Node):
         with self._state_lock:
             self.last_heartbeat_ts = self.state_container.last_heartbeat_s
             self.connected = self.state_container.connected
+            self.armed = self.state_container.armed
 
         if now - self.last_heartbeat_ts >= self.heartbeat_check_interval:
             self.heartbeat = False
@@ -565,10 +680,25 @@ class BridgePrototype(Node):
             self.connect() # try to connect
 
         
+
+        
         #################################################
         ### active heartbeat and connection
         if self.heartbeat:
+            #################################################
+            ### Direct operator override #######
+            if self.operator_control_lock: # recent operator direct command
+                command_age_s = now - self.last_operator_control_update_ts
+                if command_age_s <= self.operator_control_timeout: # command is recent enough
+                    self.send_direct_control(self.operator_control_cmd)
+                elif command_age_s > self.operator_control_timeout:
+                    if self.state_container.base_mode != self.mode_after_direct_control_timeout: # check whether already in safe mode
+                        self.set_mode(self.mode_after_direct_control_timeout)
+                        self.get_logger().info(f"Operator control timeout, engaged {self.ROVER_MODE[self.mode_after_direct_control_timeout]} mode.")
 
+
+            ##################################################
+            ### telemetry publishing ########
             for telem_publish, freq in self.desired_hz_publish.items(): # get publisher functions with their desired rates
                 if now - self.last_publish_ts[telem_publish] >= 1/freq: # look up publishing frequencies with publisher function as key
                     telem_publish()
