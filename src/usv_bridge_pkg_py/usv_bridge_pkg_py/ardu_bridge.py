@@ -3,7 +3,7 @@ import rclpy
 from rclpy.node import Node
 from pymavlink import mavutil
 from geometry_msgs.msg import Twist
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, String
 import time
 
 from dataclasses import dataclass, field
@@ -103,7 +103,7 @@ class BridgePrototype(Node):
         ########################################################################
         ### Node parameters
 
-        self.declare_parameter("print_debug", True)
+        self.declare_parameter("print_debug", False)
 
         self.print_debug = self.get_parameter("print_debug").value
 
@@ -124,7 +124,7 @@ class BridgePrototype(Node):
         ### telemetry
         self.wanted_msgs = {
             "HEARTBEAT", "ATTITUDE", "LOCAL_POSITION_NED", "GLOBAL_POSITION_INT",
-            "SYS_STATUS", "EKF_STATUS_REPORT", "NAV_CONTROLLER_OUTPUT"
+            "SYS_STATUS", "EKF_STATUS_REPORT", "NAV_CONTROLLER_OUTPUT", "STATUSTEXT", "COMMAND_ACK"
             }
         self.msg_handlers: Dict[str, Callable[[MavState, object], None]] = {
             "HEARTBEAT": self.on_heartbeat,
@@ -134,6 +134,8 @@ class BridgePrototype(Node):
             "SYS_STATUS": self.on_sys_status,
             "NAV_CONTROLLER_OUTPUT": self.on_nav_controller_output,
             "EKF_STATUS_REPORT": self.on_ekf_status_report,
+            "STATUSTEXT": self.on_statustext,
+            "COMMAND_ACK": self.on_command_ack
         }
         self.desired_hz_mav = {
             # Low-rate link health / mode
@@ -169,33 +171,39 @@ class BridgePrototype(Node):
         }
 
         
-        self.ROVER_MODE = {
-            0: "MANUAL",
-            1: "ACRO",
-            3: "STEERING",
-            4: "HOLD",
-            5: "LOITER",
-            6: "FOLLOW",
-            7: "SIMPLE",
-            10: "AUTO",
-            11: "RTL",
-            12: "SMART_RTL",
-            15: "GUIDED",
-            16: "INITIALISING",
+        self.ROVER_MODE_BLUEBOAT = {
+            0: 'MANUAL',
+            1: 'ACRO',
+            3: 'STEERING',
+            4: 'HOLD',
+            5: 'LOITER',
+            6: 'FOLLOW',
+            7: 'SIMPLE',
+            #15: "AUTO",
+            11: 'RTL',
+            #11: "SMART_RTL",
+            15: 'GUIDED',
+            16: 'INITIALISING',
         }
 
         ### connection parameters
         self.declare_parameter("udp_string_pamela", "udpin:0.0.0.0:14552")
         self.declare_parameter("udp_string_blueboat", "udpin:0.0.0.0:14550")
         self.declare_parameter("auto_arm_on_connection", False) # !!! Leave at False !!! Should only be activated for rovers. Definition in vehicle profile step
+        self.declare_parameter("arming_default_mode", "HOLD") # in which mode to arm
+        self.declare_parameter("discover_rover_modes_on_boot", False) # iterates through all modes whether can be used
 
         self.udp_string_pamela = self.get_parameter("udp_string_pamela").value
         self.udp_string_blueboat = self.get_parameter("udp_string_blueboat").value
         self.auto_arm_on_connection = self.get_parameter("auto_arm_on_connection").value
+        self.arming_default_mode = self.get_parameter("arming_default_mode").value
+        self.discover_rover_modes_on_boot = self.get_parameter("discover_rover_modes_on_boot").value
 
         ### operator override parameters
-        self.declare_parameter("operator_control_timeout", 0.1) # s, how long after last operator command the vehicle enters hold/loiter mode
+        self.declare_parameter("operator_control_max_age", 0.1) # s, for how long a single command would be sent
+        self.declare_parameter("operator_control_timeout", 0.5) # s, how long after last operator command the vehicle enters hold/loiter mode
         self.operator_control_timeout = self.get_parameter("operator_control_timeout").value
+        self.operator_control_max_age = self.get_parameter("operator_control_max_age").value
 
         ### direct control parameters
         self.declare_parameter("direct_control_invert_reverse_turn", False) # inverts turning direction when reversing, more natural boating
@@ -204,9 +212,9 @@ class BridgePrototype(Node):
         self.declare_parameter("rc_override_limit_ccw", 1400)
         self.declare_parameter("rc_override_limit_cw", 1600)
 
-        self.declare_parameter("manual_control_limit_x", 0.5) # m/s
-        self.declare_parameter("manual_control_limit_y", 0.5) # m/s
-        self.declare_parameter("manual_control_limit_z", 0.5) # m/s
+        self.declare_parameter("manual_control_limit_x", 0.2) # m/s
+        self.declare_parameter("manual_control_limit_y", 0.2) # m/s
+        self.declare_parameter("manual_control_limit_z", 0.2) # m/s
 
         self.declare_parameter("manual_control_limit_rx", 0.2) # rad/s
         self.declare_parameter("manual_control_limit_ry", 0.2) # rad/s
@@ -253,6 +261,7 @@ class BridgePrototype(Node):
         self.last_control_sent_ts = 0.0
         self.last_telemetry_check_ts = 0.0
         self.last_connection_retry_ts = 0.0
+        self.last_mode_change_request_ts = 0.0
 
 
         self.last_publish_ts = {} # empty dictionary for the last_publish_ts for the individual publishers
@@ -278,20 +287,24 @@ class BridgePrototype(Node):
         #### remote command container
         self.operator_control_cmd = Twist()
         self.direct_control_cmd = Twist()
+        self.last_requested_mode_change = 'undefined'
         #### rc override buffer
         self.steer = 1500
         self.throttle = 1500
 
+        self.discovered_rover_modes = False
         self.current_mode = 'MANUAL'
         self.connected = False
         self.heartbeat = False
         self.armed = False
         self.operator_control_lock = False # flag to keep track of whether vehicle can accept commands that are not direct user control
+        self.operator_control_lock_mode_requested = False # flag to keep track whether the hold mode change has been requested
 
         ##############################################################################
         ### PUBLISHERS ###################
 
         self.attitude_publisher = self.create_publisher(Float32, "/yaw", 1)
+        self.status_publisher = self.create_publisher(String, "/system_status", 1)
 
 
         ###############################################################################
@@ -308,15 +321,20 @@ class BridgePrototype(Node):
 
         # vehicle profile connection variables
         self.udp_string = None
+        self.ROVER_MODE = {}
+
+        self._ap_sysid: Optional[int] = None
+        self._ap_compid: Optional[int] = None
         
         ### define vehicle profile
         if self.vehicle_profile not in ["blueboat", "pamela"]:
             self.get_logger().warn(f"Selected vehicle profile {self.vehicle_profile} invalid. Mind capital letters.")
         elif self.vehicle_profile == "blueboat":
             self.send_direct_control = self.send_manual_control # function pointers
+            self.ROVER_MODE = self.ROVER_MODE_BLUEBOAT
             self.udp_string = self.udp_string_blueboat
-            self.mode_for_direct_control = 15 # "guided"
-            self.mode_after_direct_control_timeout = 4 # "hold" for now, potentially loiter later
+            self.mode_for_direct_control = 'MANUAL' # "GUIDED" or "MANUAL", "GUIDED" works sometimes
+            self.mode_after_direct_control_timeout = 'HOLD' # "hold" for now, potentially loiter later
             self.auto_arm_on_connection = True # not too dangerous on a boat, dangerous on UAV
 
         elif self.vehicle_profile == "pamela":
@@ -368,8 +386,15 @@ class BridgePrototype(Node):
                     self._mav_thread.start()
                     self.get_logger().info("Started MAVLink RX thread.")
 
+                
+
+                if not self.discovered_rover_modes and self.discover_rover_modes_on_boot:
+                    self.discover_rover_modes()
+
+
                 if self.auto_arm_on_connection: # TODO: bad idea? :P
-                    self.arm()
+                    self.arm_success = self.arm()
+                    
 
                 
                 now = self.get_clock().now().nanoseconds / 1e9
@@ -377,6 +402,42 @@ class BridgePrototype(Node):
             except Exception as e:
                 self.get_logger().warn(f"Could not connect to autopilot instance: {e}")
                 self.connected = False
+
+    def discover_rover_modes(self):
+        """Try setting common Rover modes while DISARMED and log resulting custom_mode."""
+        if self.bridge is None:
+            return
+
+
+        disarm_success = self.disarm() # make sure vehicle is disarmed.
+
+
+        modes_to_try = [
+            "MANUAL", "ACRO", "STEERING", "HOLD", "LOITER",
+            "GUIDED", "AUTO", "RTL", "SMART_RTL"
+        ]
+
+        self.get_logger().warn("Discovering mode IDs (disarmed). Watch HEARTBEAT.custom_mode...")
+
+        for name in modes_to_try:
+            try:
+                self.bridge.set_mode_apm(name)
+            except Exception as e:
+                self.get_logger().warn(f"set_mode_apm({name}) failed: {e}")
+                continue
+
+            # wait a little for heartbeat update
+            t0 = time.time()
+            target_cm = None
+            while time.time() - t0 < 4.0:
+                with self._state_lock:
+                    cm = self.state_container.custom_mode
+                # Heuristic: if your mapping already knows the name, ignore; we just want the number.
+                target_cm = cm
+                time.sleep(0.2)
+
+            self.get_logger().info(f"Requested {name:10s} -> custom_mode now {target_cm}")
+            #time.sleep(0.5)
 
 
     def set_message_interval(self, master: mavutil.mavlink_connection, msg_id: int, hz: float, *, retries: int = 2, delay_s: float = 0.05,
@@ -408,15 +469,68 @@ class BridgePrototype(Node):
         for msg_id, hz in self.desired_hz_mav.items():
             self.set_message_interval(master, msg_id, hz)
 
-    ### READ MAVLINK MESSAGES
+    # ### READ MAVLINK MESSAGES
+
+
+    # def _mavlink_rx_loop(self):
+    #     """
+    #     Dedicated receiver thread.
+    #     - Reads MAVLink messages
+    #     - Filters wanted types
+    #     - Dispatches to self.msg_handlers[type](state, msg)
+    #     - Updates timestamps for heartbeat/connection logic
+    #     """
+    #     if self.bridge is None:
+    #         return
+
+    #     last_rx = time.time()
+
+    #     while not self._mav_stop.is_set():
+    #         try:
+    #             msg = self.bridge.recv_match(blocking=True, timeout=0.2)
+    #             now = time.time()
+
+    #             if msg is None:
+    #                 # If we've heard nothing for a while, mark disconnected
+    #                 if now - last_rx > 2.0:
+    #                     with self._state_lock:
+    #                         self.state_container.connected = False
+    #                 continue
+
+    #             last_rx = now
+    #             mtype = msg.get_type()
+
+    #             if mtype not in self.wanted_msgs:
+    #                 continue
+
+    #             handler = self.msg_handlers.get(mtype)
+    #             if handler:
+    #                 with self._state_lock:
+    #                     handler(self.state_container, msg)
+
+    #                     # Keep these in sync with your main-loop connection checks
+    #                     if mtype == "HEARTBEAT":
+    #                         self.last_heartbeat_ts = self.get_clock().now().nanoseconds / 1e9
+    #                         self.heartbeat = True
+    #                         self.connected = True
+
+    #         except Exception as e:
+    #             # Most common during shutdown or link drop
+    #             self.get_logger().debug(f"MAVLink RX loop exception: {e}")
+    #             with self._state_lock:
+    #                 self.state_container.connected = False
+    #             time.sleep(0.2)
+
     def _mavlink_rx_loop(self):
         """
         Dedicated receiver thread.
+        - locks onto actual autopilot (not router or GCS)
         - Reads MAVLink messages
         - Filters wanted types
         - Dispatches to self.msg_handlers[type](state, msg)
         - Updates timestamps for heartbeat/connection logic
         """
+
         if self.bridge is None:
             return
 
@@ -428,7 +542,6 @@ class BridgePrototype(Node):
                 now = time.time()
 
                 if msg is None:
-                    # If we've heard nothing for a while, mark disconnected
                     if now - last_rx > 2.0:
                         with self._state_lock:
                             self.state_container.connected = False
@@ -437,6 +550,49 @@ class BridgePrototype(Node):
                 last_rx = now
                 mtype = msg.get_type()
 
+                # --------------------------------------------------
+                # Autopilot locking logic
+                # --------------------------------------------------
+                # Idea: there are multiple components publishing heartbeat messages in the network (router, gcs...) but only the actual autopilot will
+                # send a mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA message. So the system sending that will be saved as the actual autopilot
+                if mtype == "HEARTBEAT":
+
+                    sysid = msg.get_srcSystem()
+                    compid = msg.get_srcComponent()
+
+                    # Lock onto autopilot once
+                    if (
+                        msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA
+                    ):
+                        if self._ap_sysid is None:
+                            self._ap_sysid = sysid
+                            self._ap_compid = compid
+                            self.bridge.target_system = self._ap_sysid
+                            self.bridge.target_component = self._ap_compid
+                            self.get_logger().info(
+                                f"Locked onto autopilot sys={sysid} comp={compid}"
+                            )
+
+                    # Ignore heartbeats not from locked autopilot
+                    if (
+                        self._ap_sysid is not None
+                        and (sysid != self._ap_sysid or compid != self._ap_compid)
+                    ):
+                        continue
+
+                # --------------------------------------------------
+                # Filter everything else to autopilot only
+                # --------------------------------------------------
+                if self._ap_sysid is not None:
+                    if (
+                        msg.get_srcSystem() != self._ap_sysid
+                        or msg.get_srcComponent() != self._ap_compid
+                    ):
+                        continue
+
+                # --------------------------------------------------
+                # Normal processing
+                # --------------------------------------------------
                 if mtype not in self.wanted_msgs:
                     continue
 
@@ -445,20 +601,19 @@ class BridgePrototype(Node):
                     with self._state_lock:
                         handler(self.state_container, msg)
 
-                        # Keep these in sync with your main-loop connection checks
-                        if mtype == "HEARTBEAT":
-                            self.last_heartbeat_ts = self.get_clock().now().nanoseconds / 1e9
-                            self.heartbeat = True
-                            self.connected = True
-
             except Exception as e:
-                # Most common during shutdown or link drop
                 self.get_logger().debug(f"MAVLink RX loop exception: {e}")
-                with self._state_lock:
-                    self.state_container.connected = False
                 time.sleep(0.2)
 
     def on_heartbeat(self, state: MavState, msg) -> None:
+        # debug part
+        if self.print_debug:
+            sysid = msg.get_srcSystem()
+            compid = msg.get_srcComponent()
+            self.get_logger().info(
+                f"HB from sys={sysid} comp={compid} type={msg.type} autopilot={msg.autopilot} base_mode={msg.base_mode} custom_mode={msg.custom_mode}"
+            )
+        ################
         state.last_heartbeat_s = time.time()
         state.connected = True
 
@@ -520,38 +675,121 @@ class BridgePrototype(Node):
         state.ekf_compass_var = float(msg.compass_variance)
         state.ekf_terrain_alt_var = float(msg.terrain_alt_variance)
 
+    def on_statustext(self, state: MavState, msg) -> None:
+        # msg.text is bytes or str depending on dialect
+        text = msg.text.decode(errors="ignore") if isinstance(msg.text, (bytes, bytearray)) else str(msg.text)
+        self.get_logger().warn(f"STATUSTEXT[{msg.severity}]: {text}")
+
+    def on_command_ack(self, state: MavState, msg) -> None:
+        # msg.command is the MAV_CMD id, msg.result is MAV_RESULT
+        self.get_logger().info(f"COMMAND_ACK: cmd={msg.command} result={msg.result}")
+
     ### SEND MAVLINK MESSAGES
 
-    def arm(self):
-        #arming message
-        self.bridge.mav.command_long_send(
-            self.bridge.target_system,
-            self.bridge.target_component,
-            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-            0,
-            1, # 0 for disarm, 1 for arm
-            0, 0, 0, 0, 0, 0
-        )
+    
+    def arm(self, arm_mode_name_override='HOLD') -> bool:
+        self.get_logger().info(f"Arming requested.")
+        if not self.set_mode_and_wait(arm_mode_name_override):
+            self.get_logger().error(f"! Could not switch into safe arming mode {arm_mode_name_override} ! Arming not successful.")
+            return False
+        try:
+            self.bridge.arducopter_arm()
+        except Exception as e:
+            self.get_logger().warn(f"Arming failed: {e}")
+            return False
+
+        # Wait for armed confirmation
+        t0 = time.time()
+        while time.time() - t0 < 3.0:
+            with self._state_lock:
+                armed = self.state_container.armed
+            if armed:
+                self.get_logger().warn("!!! Vehicle armed !!!")
+                self.armed = True
+                return True
+            time.sleep(0.05)
+
+        self.get_logger().warn("Arming timed out.")
+        return False
 
     def disarm(self):
-        #arming message
-        self.bridge.mav.command_long_send(
-            self.bridge.target_system,
-            self.bridge.target_component,
-            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-            0,
-            0, # 0 for disarm, 1 for arm
-            0, 0, 0, 0, 0, 0
-        )
+        #disarming message
+        # self.bridge.mav.command_long_send(
+        #     self.bridge.target_system,
+        #     self.bridge.target_component,
+        #     mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+        #     0,
+        #     0, # 0 for disarm, 1 for arm
+        #     0, 0, 0, 0, 0, 0
+        # )
+        try:
+            self.bridge.arducopter_disarm()
+        except Exception as e:
+            self.get_logger().warn(f"Disarming failed: {e}")
+            return False
 
-    def set_mode(self, mode_id):
-        self.bridge.mav.command_long_send(
-            self.bridge.target_system, self.bridge.target_component,
-            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
-            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, # Mode flag
-            mode_id, # Custom mode
-            0, 0, 0, 0, 0 # Unused parameters
-        )
+        # Wait for disarmed confirmation
+        t0 = time.time()
+        while time.time() - t0 < 3.0:
+            with self._state_lock:
+                armed = self.state_container.armed
+            if armed == False:
+                self.get_logger().warn("!! disarmed !!")
+                self.armed = False
+                return False
+            time.sleep(0.05)
+
+        self.get_logger().warn("Arming timed out.")
+        return False
+
+    def set_mode_by_id(self, mode_id: int):
+        self.bridge.set_mode_apm(self.ROVER_MODE[mode_id])
+
+    def set_mode_by_name(self, mode_name: str):
+        if self.last_requested_mode_change != mode_name:
+            self.get_logger().info(f"Requesting mode {mode_name}")
+            now = self.get_clock().now().nanoseconds / 1e9
+            self.bridge.set_mode_apm(mode_name)
+            self.last_requested_mode_change = mode_name
+            self.last_mode_change_request_ts = now
+
+
+    def set_mode_and_wait(self, mode_name: str, timeout_s: float = 3.0) -> bool:
+        
+        if self.last_requested_mode_change == mode_name: # already requested mode change
+            return True
+        if self.bridge is None:
+            return False
+
+        self.get_logger().info(f"Requesting mode {mode_name}")
+        now = self.get_clock().now().nanoseconds / 1e9
+        self.last_mode_change_request_ts = now
+        self.last_requested_mode_change = mode_name
+        try:
+            self.bridge.set_mode_apm(mode_name)
+        except Exception as e:
+            self.get_logger().warn(f"Failed to request mode {mode_name}: {e}")
+            return False
+
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            with self._state_lock:
+                current_mode = self.state_container.custom_mode
+
+            expected_id = None
+            for k, v in self.ROVER_MODE.items():
+                if v == mode_name:
+                    expected_id = k
+                    break
+
+            if expected_id is not None and current_mode == expected_id:
+                
+                return True
+
+            time.sleep(0.05)
+
+        self.get_logger().warn(f"Mode switch to {mode_name} timed out.")
+        return False
 
     #### OPERATOR CONTROL OVERRIDE
     def deactivate_operator_control_lock(self):
@@ -574,10 +812,11 @@ class BridgePrototype(Node):
         if self.bridge is None or not self.connected:
             return
         if twist is not None:
-            if self.state_container.base_mode != self.mode_for_direct_control and self.mode_for_direct_control is not None:
-                self.set_mode(self.mode_for_direct_control)
-                self.get_logger().info(f"Attempt changing to {self.ROVER_MODE[self.mode_for_direct_control]} to send manual control commands.")
-            elif self.state_container.base_mode == self.mode_for_direct_control and self.mode_for_direct_control is not None:
+            if self.state_container.custom_mode != self.mode_for_direct_control and self.mode_for_direct_control is not None:
+                mode_set = self.set_mode_and_wait(self.mode_for_direct_control)
+
+                # self.get_logger().info(f"Attempt changing to {self.mode_for_direct_control} to send manual control commands.")
+            elif self.state_container.custom_mode == self.mode_for_direct_control and self.mode_for_direct_control is not None:
                 x = clamp(twist.linear.x / self.manual_control_limit_x, -1.0, 1.0)
                 r = clamp(twist.angular.z / self.manual_control_limit_rz, -1.0, 1.0)
 
@@ -623,7 +862,7 @@ class BridgePrototype(Node):
     def publish_global_position(self):
         return
     def publish_sys_status(self):
-        return
+        self.status_publisher.publish(String(data=f"Armed: {self.state_container.armed}, current mode: {self.ROVER_MODE[self.state_container.custom_mode]}"))
     def publish_nav_controller_output(self):
         return
     def publish_ekf_status(self):
@@ -672,9 +911,7 @@ class BridgePrototype(Node):
         if now - self.last_heartbeat_ts >= self.heartbeat_check_interval:
             self.heartbeat = False
         else:
-            if not self.connected:
-                self.configure_stream_rates(self.bridge)
-                self.get_logger().info("Connected to autopilot")
+            self.heartbeat = True
 
         if not self.connected and now - self.last_connection_retry_ts >= self.conn_retry_interval:
             self.connect() # try to connect
@@ -689,12 +926,12 @@ class BridgePrototype(Node):
             ### Direct operator override #######
             if self.operator_control_lock: # recent operator direct command
                 command_age_s = now - self.last_operator_control_update_ts
-                if command_age_s <= self.operator_control_timeout: # command is recent enough
+                if command_age_s <= self.operator_control_max_age: # command is recent enough
                     self.send_direct_control(self.operator_control_cmd)
                 elif command_age_s > self.operator_control_timeout:
-                    if self.state_container.base_mode != self.mode_after_direct_control_timeout: # check whether already in safe mode
-                        self.set_mode(self.mode_after_direct_control_timeout)
-                        self.get_logger().info(f"Operator control timeout, engaged {self.ROVER_MODE[self.mode_after_direct_control_timeout]} mode.")
+                    if self.ROVER_MODE[self.state_container.custom_mode] != self.mode_after_direct_control_timeout: # check whether already in safe mode
+                        mode_set = self.set_mode_and_wait(self.mode_after_direct_control_timeout)
+                        #self.get_logger().info(f"Operator control timeout, engaged {self.mode_after_direct_control_timeout} mode.")
 
 
             ##################################################
@@ -704,15 +941,12 @@ class BridgePrototype(Node):
                     telem_publish()
                     self.last_publish_ts[telem_publish] = now
 
-            if now - self.last_control_sent_ts >= 1.0/self.manual_control_frequency:
-                self.send()
-                self.last_control_sent_ts = now
-
     #################################################################
     ### Node shutdown
 
     def destroy_node(self):
-        self.get_logger().info("Shutting down: stopping MAVLink RX thread...")
+        self.get_logger().info("Shutting down: Disarming and stopping MAVLink RX thread...")
+        self.disarm_success = self.disarm()
         try:
             self._mav_stop.set()
             if self.bridge is not None:
