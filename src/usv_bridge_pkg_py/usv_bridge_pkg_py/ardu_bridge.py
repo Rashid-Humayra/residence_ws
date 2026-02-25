@@ -186,8 +186,24 @@ class BridgePrototype(Node):
             16: 'INITIALISING',
         }
 
+        self.ROVER_MODE_PAMELA = {
+            0: 'MANUAL',
+            1: 'ACRO',
+            3: 'STEERING',
+            4: 'HOLD',
+            5: 'LOITER',
+            6: 'FOLLOW',
+            7: 'SIMPLE',
+            #15: "AUTO",
+            11: 'RTL',
+            #11: "SMART_RTL",
+            15: 'GUIDED',
+            16: 'INITIALISING',
+        }
+
+
         ### connection parameters
-        self.declare_parameter("udp_string_pamela", "udpin:0.0.0.0:14552")
+        self.declare_parameter("udp_string_pamela", "udpin:0.0.0.0:14550")
         self.declare_parameter("udp_string_blueboat", "udpin:0.0.0.0:14550")
         self.declare_parameter("auto_arm_on_connection", False) # !!! Leave at False !!! Should only be activated for rovers. Definition in vehicle profile step
         self.declare_parameter("arming_default_mode", "HOLD") # in which mode to arm
@@ -200,13 +216,14 @@ class BridgePrototype(Node):
         self.discover_rover_modes_on_boot = self.get_parameter("discover_rover_modes_on_boot").value
 
         ### operator override parameters
-        self.declare_parameter("operator_control_max_age", 0.1) # s, for how long a single command would be sent
+        self.declare_parameter("operator_control_max_age", 0.05) # s, for how long a single command would be sent
         self.declare_parameter("operator_control_timeout", 0.5) # s, how long after last operator command the vehicle enters hold/loiter mode
         self.operator_control_timeout = self.get_parameter("operator_control_timeout").value
         self.operator_control_max_age = self.get_parameter("operator_control_max_age").value
 
         ### direct control parameters
         self.declare_parameter("direct_control_invert_reverse_turn", False) # inverts turning direction when reversing, more natural boating
+        self.declare_parameter("rc_override_neutral", 1500)
         self.declare_parameter("rc_override_limit_forward", 1600)
         self.declare_parameter("rc_override_limit_reverse", 1400)
         self.declare_parameter("rc_override_limit_ccw", 1400)
@@ -223,6 +240,7 @@ class BridgePrototype(Node):
 
 
         self.direct_control_invert_reverse_turn = self.get_parameter("direct_control_invert_reverse_turn").value
+        self.rc_override_neutral = self.get_parameter("rc_override_neutral").value
         self.rc_override_limit_forward = self.get_parameter("rc_override_limit_forward").value
         self.rc_override_limit_reverse = self.get_parameter("rc_override_limit_reverse").value
         self.rc_override_limit_ccw = self.get_parameter("rc_override_limit_ccw").value
@@ -322,6 +340,7 @@ class BridgePrototype(Node):
         # vehicle profile connection variables
         self.udp_string = None
         self.ROVER_MODE = {}
+        self.ROVER_MODE_INDEX = {}
 
         self._ap_sysid: Optional[int] = None
         self._ap_compid: Optional[int] = None
@@ -330,7 +349,7 @@ class BridgePrototype(Node):
         if self.vehicle_profile not in ["blueboat", "pamela"]:
             self.get_logger().warn(f"Selected vehicle profile {self.vehicle_profile} invalid. Mind capital letters.")
         elif self.vehicle_profile == "blueboat":
-            self.send_direct_control = self.send_manual_control # function pointers
+            self.send_direct_control = self.send_rc_override_blueboat # function pointers. Alternatives: self.send_manual_control_blueboat, self.send_rc_override_blueboat
             self.ROVER_MODE = self.ROVER_MODE_BLUEBOAT
             self.udp_string = self.udp_string_blueboat
             self.mode_for_direct_control = 'MANUAL' # "GUIDED" or "MANUAL", "GUIDED" works sometimes
@@ -338,9 +357,19 @@ class BridgePrototype(Node):
             self.auto_arm_on_connection = True # not too dangerous on a boat, dangerous on UAV
 
         elif self.vehicle_profile == "pamela":
-            self.send_direct_control = self.send_rc_override # function pointers
+            self.send_direct_control = self.send_rc_override_pamela # function pointers
+            self.ROVER_MODE = self.ROVER_MODE_PAMELA
+            self.mode_for_direct_control = 'MANUAL'
+            self.mode_after_direct_control_timeout = 'MANUAL'
             self.udp_string = self.udp_string_pamela
             self.auto_arm_on_connection = True
+            self.arming_default_mode = 'MANUAL' # override the arming_default_mode for Pamela
+
+
+        ################################################################################
+        #### CREATE INVERTED ROVER MODE LOOKUP TABLE for MODE --> INDEX
+        for key, item in self.ROVER_MODE.items():
+            self.ROVER_MODE_INDEX[item] = key
 
         ################################################################################
         #### initial connection ###########
@@ -521,6 +550,9 @@ class BridgePrototype(Node):
     #                 self.state_container.connected = False
     #             time.sleep(0.2)
 
+    #################################################################################################################
+    #### MAVLINK RECEIVER THREAD #######################################
+
     def _mavlink_rx_loop(self):
         """
         Dedicated receiver thread.
@@ -684,6 +716,9 @@ class BridgePrototype(Node):
         # msg.command is the MAV_CMD id, msg.result is MAV_RESULT
         self.get_logger().info(f"COMMAND_ACK: cmd={msg.command} result={msg.result}")
 
+    ##########################################################################################################
+    ##########################################################################################################
+
     ### SEND MAVLINK MESSAGES
 
     
@@ -796,27 +831,15 @@ class BridgePrototype(Node):
         self.get_logger().warn("Operator control lock deactivate.")
         self.operator_control_lock = False
 
-    def send_rc_override(self, steer=None, throttle=None): # TODO: fix this for Pamela
-        channels = [65535]*18
-        if steer is not None:
-            channels[0] = steer
-        if throttle is not None:
-            channels[2] = throttle
-        self.bridge.mav.rc_channels_override_send(
-            self.bridge.target_system, 
-            self.bridge.target_component, 
-            *channels
-        )
-
-    def send_manual_control(self, twist=None):
+    def send_manual_control_blueboat(self, twist=None):
         if self.bridge is None or not self.connected:
             return
         if twist is not None:
-            if self.state_container.custom_mode != self.mode_for_direct_control and self.mode_for_direct_control is not None:
+            if self.state_container.custom_mode != self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
                 mode_set = self.set_mode_and_wait(self.mode_for_direct_control)
 
                 # self.get_logger().info(f"Attempt changing to {self.mode_for_direct_control} to send manual control commands.")
-            elif self.state_container.custom_mode == self.mode_for_direct_control and self.mode_for_direct_control is not None:
+            elif self.state_container.custom_mode == self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
                 x = clamp(twist.linear.x / self.manual_control_limit_x, -1.0, 1.0)
                 r = clamp(twist.angular.z / self.manual_control_limit_rz, -1.0, 1.0)
 
@@ -847,6 +870,85 @@ class BridgePrototype(Node):
     
     def send(self):
         self.send_rc_override(self.steer, self.throttle)
+    #### Blueboat ########
+
+    def send_rc_override_blueboat(self, twist):
+        #self.get_logger().info(f"Preparing RC override, current mode: {self.state_container.custom_mode}, direct control mode: {self.mode_for_direct_control}")
+        if self.state_container.custom_mode != self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
+                #self.get_logger().info("Setting right mode for RC override")
+                mode_set = self.set_mode_and_wait(self.mode_for_direct_control)
+
+                # self.get_logger().info(f"Attempt changing to {self.mode_for_direct_control} to send manual control commands.")
+        elif self.state_container.custom_mode == self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
+            #self.get_logger().info("Calculating RC override")
+            x = clamp(twist.linear.x / self.manual_control_limit_x, -1.0, 1.0)
+            r = clamp(twist.angular.z / self.manual_control_limit_rz, -1.0, 1.0)
+
+            x_pw = int(x * abs(self.rc_override_limit_forward - self.rc_override_neutral) + self.rc_override_neutral)
+            r_pw = int(-1* (r * abs(self.rc_override_limit_cw - self.rc_override_neutral)) + self.rc_override_neutral) # inverted to match pamela
+
+
+            
+            # Send MANUAL_CONTROL
+            try:
+                self.rc_override_pamela(r_pw, x_pw)
+            except Exception as e:
+                self.get_logger().warn(f"Could not send manual command: {e}")
+
+
+
+    def rc_override_blueboat(self,steer=None, throttle=None):
+        #self.get_logger().info("Sending RC override")
+        channels = [65535]*18
+        if steer is not None:
+            channels[0] = steer
+        if throttle is not None:
+            channels[2] = throttle
+        self.bridge.mav.rc_channels_override_send(
+            self.bridge.target_system, 
+            self.bridge.target_component, 
+            *channels
+        )
+
+
+    #### Pamela #####
+    def send_rc_override_pamela(self, twist):
+        #self.get_logger().info(f"Preparing RC override, current mode: {self.state_container.custom_mode}, direct control mode: {self.mode_for_direct_control}")
+        if self.state_container.custom_mode != self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
+                #self.get_logger().info("Setting right mode for RC override")
+                mode_set = self.set_mode_and_wait(self.mode_for_direct_control)
+
+                # self.get_logger().info(f"Attempt changing to {self.mode_for_direct_control} to send manual control commands.")
+        elif self.state_container.custom_mode == self.ROVER_MODE_INDEX[self.mode_for_direct_control] and self.mode_for_direct_control is not None:
+            #self.get_logger().info("Calculating RC override")
+            x = clamp(twist.linear.x / self.manual_control_limit_x, -1.0, 1.0)
+            r = clamp(twist.angular.z / self.manual_control_limit_rz, -1.0, 1.0)
+
+            x_pw = int(x * abs(self.rc_override_limit_forward - self.rc_override_neutral) + self.rc_override_neutral)
+            r_pw = int(-1* (r * abs(self.rc_override_limit_cw - self.rc_override_neutral)) + self.rc_override_neutral) # inverted to match pamela
+
+
+            
+            # Send MANUAL_CONTROL
+            try:
+                self.rc_override_pamela(r_pw, x_pw)
+            except Exception as e:
+                self.get_logger().warn(f"Could not send manual command: {e}")
+
+
+
+    def rc_override_pamela(self,steer=None, throttle=None):
+        #self.get_logger().info("Sending RC override")
+        channels = [65535]*18
+        if steer is not None:
+            channels[0] = steer
+        if throttle is not None:
+            channels[2] = throttle
+        self.bridge.mav.rc_channels_override_send(
+            self.bridge.target_system, 
+            self.bridge.target_component, 
+            *channels
+        )
 
     
 
@@ -922,17 +1024,37 @@ class BridgePrototype(Node):
         #################################################
         ### active heartbeat and connection
         if self.heartbeat:
+            ################################################
+            # LOGIC: operator command > manual control command from companion computer > waypoint command. Additionally, waypoints are switched to
+            # "inactive" if manual control from either operator or companion computer has been sent while waypoint was active
             #################################################
+            ### FLAGS
+            followed_operator_command = False
+            followed_manual_onboard_command = False
+            followed_waypoint_command = False
+
             ### Direct operator override #######
             if self.operator_control_lock: # recent operator direct command
                 command_age_s = now - self.last_operator_control_update_ts
                 if command_age_s <= self.operator_control_max_age: # command is recent enough
                     self.send_direct_control(self.operator_control_cmd)
+                elif self.operator_control_max_age < command_age_s <= self.operator_control_timeout:
+                    self.send_direct_control(Twist()) # send empty Twist message to stop vehicle
                 elif command_age_s > self.operator_control_timeout:
                     if self.ROVER_MODE[self.state_container.custom_mode] != self.mode_after_direct_control_timeout: # check whether already in safe mode
                         mode_set = self.set_mode_and_wait(self.mode_after_direct_control_timeout)
-                        #self.get_logger().info(f"Operator control timeout, engaged {self.mode_after_direct_control_timeout} mode.")
+                        self.get_logger().info(f"Operator control timeout, engaged {self.mode_after_direct_control_timeout} mode.")
+                followed_operator_command = True
 
+            ### Onboard computer command
+
+            if not followed_operator_command:
+                print("Getting ready to follow onboard computer command")
+
+                followed_manual_onboard_command = True
+
+            if not followed_manual_onboard_command:
+                print("Getting ready to follow waypoint command")
 
             ##################################################
             ### telemetry publishing ########

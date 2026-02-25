@@ -41,7 +41,6 @@ class BridgePrototype(Node):
         
         self.bridge.wait_heartbeat()
 
-        self.bridge.wait
 
         #self.bridge = mavutil.mavlink_connection('udpin:0.0.0.0:14550')
 
