@@ -109,7 +109,7 @@ class BridgePrototype(Node):
 
         ########################################################################
         ### system parameters
-        self.declare_parameter("vehicle_profile", "blueboat") # options: "pamela", "blueboat", eventually "uav"
+        self.declare_parameter("vehicle_profile", "pamela") # options: "pamela", "blueboat", eventually "uav"
         self.vehicle_profile = self.get_parameter("vehicle_profile").value
         mavutil.set_dialect("ardupilotmega")
         ########################################

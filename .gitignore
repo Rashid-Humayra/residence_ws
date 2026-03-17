@@ -1,6 +1,5 @@
-# Build output directories #
-###########################
-/build/
-/install/
-/log/
-__pycache__/
+build/
+install/
+log/
+*.db3
+*.bag
